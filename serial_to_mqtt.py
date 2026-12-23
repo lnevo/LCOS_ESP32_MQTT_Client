@@ -211,7 +211,10 @@ def _publish_bridge_status(
     """Publish lifecycle payload to BRIDGE_STATUS_TOPIC. Returns True if publish completed."""
     try:
         info = client.publish(BRIDGE_STATUS_TOPIC, payload, qos=1, retain=True)
-        info.wait_for_publish(timeout=5.0)
+        if hasattr(info, "wait_for_publish"):
+            info.wait_for_publish(timeout=5.0)
+        else:
+            time.sleep(0.2)
         if verbose:
             print(f"TX -> {BRIDGE_STATUS_TOPIC} {payload}")
         return True
@@ -230,7 +233,8 @@ def _publish_retained_sensor(
     """Retained sensor-style status (ACTIVE/INACTIVE) for JMRI MQTT sensors."""
     try:
         info = client.publish(topic, payload, qos=1, retain=True)
-        info.wait_for_publish(timeout=5.0)
+        if hasattr(info, "wait_for_publish"):
+            info.wait_for_publish(timeout=5.0)
         if verbose:
             print(f"TX -> {topic} {payload}")
     except Exception as e:
@@ -305,7 +309,8 @@ class DigiconSmlGuard:
             self._own_signalhead.append((topic, body.lower()))
         try:
             info = self._client.publish(topic, body, qos=1, retain=False)
-            info.wait_for_publish(timeout=3.0)
+            if hasattr(info, "wait_for_publish"):
+                info.wait_for_publish(timeout=3.0)
         except Exception as e:
             print(f"sml_mode MQTT {topic} {body} publish failed: {e}", file=sys.stderr)
             return
@@ -368,7 +373,8 @@ class DigiconSmlGuard:
                 self._timer = None
         try:
             info = self._client.publish(SML_MODE_TOPIC, "query", qos=1, retain=True)
-            info.wait_for_publish(timeout=3.0)
+            if hasattr(info, "wait_for_publish"):
+                info.wait_for_publish(timeout=3.0)
         except Exception as e:
             print(f"sml_mode query publish failed: {e}", file=sys.stderr)
             with self._lock:
@@ -473,7 +479,8 @@ class DigiconSmlGuard:
             self._abort_release = False
         try:
             info = self._client.publish(SML_MODE_TOPIC, "disabling", qos=1, retain=True)
-            info.wait_for_publish(timeout=3.0)
+            if hasattr(info, "wait_for_publish"):
+                info.wait_for_publish(timeout=3.0)
             print(
                 f"sml_mode: TX disabling — wait {self._disabling_wait_sec}s "
                 "for Digicon enabled ACK before Red/Unheld"
@@ -504,7 +511,8 @@ class DigiconSmlGuard:
             self._last_mode = "disabled"
         try:
             info = self._client.publish(SML_MODE_TOPIC, "disabled", qos=1, retain=True)
-            info.wait_for_publish(timeout=3.0)
+            if hasattr(info, "wait_for_publish"):
+                info.wait_for_publish(timeout=3.0)
             print(f"TX -> {SML_MODE_TOPIC} disabled")
         except Exception as e:
             print(f"sml_mode disabled publish failed: {e}", file=sys.stderr)
@@ -1243,6 +1251,14 @@ def _handle_serial_text_line(
     )
 
 
+def _turnout_state_payload_ok(payload: str) -> bool:
+    return bool(_TURNOUT_STATE_RE.match(payload.strip()))
+
+
+def _turnout_flat_payload_ok(payload: str) -> bool:
+    return bool(_TURNOUT_FLAT_PAYLOAD_RE.match(payload.strip()))
+
+
 def _mqtt_connect_ok(reason_code: object) -> bool:
     """paho-mqtt v1: rc int 0; v2: ReasonCode with is_failure."""
     if isinstance(reason_code, int):
@@ -1372,22 +1388,28 @@ def main() -> int:
                 "Subscribe signalhead: skipped "
                 "(signalhead->bridge off; use --signalhead to enable)"
             )
-        # Give the retained sml_mode a second to arrive, then challenge if enabled or watch boot-abort.
-        threading.Timer(1.0, userdata[2].maybe_start_challenge, args=("bridge-start",)).start()
+        guard = userdata[2] if isinstance(userdata, tuple) and len(userdata) > 2 else None
+        if isinstance(guard, DigiconSmlGuard):
+            # Wait for retained sml_mode, then challenge if enabled or watch boot-abort.
+            threading.Timer(
+                1.0, guard.maybe_start_challenge, args=("bridge-start",)
+            ).start()
 
     def on_message(_client, userdata, msg):
         ping_q, cmd_q, guard = userdata
-        skip_retained = bool(msg.retain) and not args.restore
-        body = msg.payload.decode("utf-8", errors="replace").strip()
-
         if msg.topic == BRIDGE_CMD_TOPIC:
-            if msg.retain:
+            if bool(getattr(msg, "retain", False)):
                 return
-            body = body.upper()
-            if body in ("RESUBSCRIBE", "RESUBSCRIBE FORCE"):
-                # Plain RESUBSCRIBE is refused while HBLOOP is healthy (it fouls MASTER);
-                # FORCE always goes. When not established, plain has no cooldown either.
-                if body == "RESUBSCRIBE" and sync_watch.hbloop_is_established():
+            try:
+                body = msg.payload.decode("utf-8", errors="replace").strip().upper()
+            except Exception:
+                return
+            if body == "RESUBSCRIBE" or body == "RESUBSCRIBE FORCE":
+                want_force = body.endswith("FORCE")
+                # While HBLOOP is healthy, refuse plain RESUBSCRIBE (avoids fouling MASTER).
+                # FORCE always allowed. When not established, plain RESUBSCRIBE still has
+                # no cooldown (force=True on the queue path).
+                if not want_force and sync_watch.hbloop_is_established():
                     print(
                         "sync: MQTT RESUBSCRIBE ignored "
                         "(HBLOOP established - use RESUBSCRIBE FORCE)",
@@ -1395,7 +1417,9 @@ def main() -> int:
                     )
                     return
                 if sync_watch.request_resubscribe(
-                    "mqtt-bridge-cmd", force=True, reset_hbloop_budget=True
+                    "mqtt-bridge-cmd",
+                    force=True,
+                    reset_hbloop_budget=True,
                 ):
                     print("sync: MQTT track/bridge/cmd RESUBSCRIBE queued")
             elif body == "PING":
@@ -1413,9 +1437,16 @@ def main() -> int:
                 except queue.Full:
                     pass
             return
-
         if heartbeat_on and msg.topic == HEARTBEAT_MQTT_TOPIC:
-            if skip_retained or body != "PING":
+            if not args.restore and bool(getattr(msg, "retain", False)):
+                return
+            try:
+                payload = msg.payload.decode("utf-8", errors="replace").strip()
+            except Exception:
+                return
+            if payload != "PING":
+                return
+            if not isinstance(ping_q, queue.Queue):
                 return
             try:
                 ping_q.put_nowait(True)
@@ -1424,23 +1455,34 @@ def main() -> int:
             return
 
         if msg.topic == SML_MODE_TOPIC:
-            guard.on_sml_mode_message(body)
+            try:
+                body = msg.payload.decode("utf-8", errors="replace").strip()
+            except Exception:
+                return
+            if isinstance(guard, DigiconSmlGuard):
+                guard.on_sml_mode_message(body)
             return
 
         if msg.topic == JMRI_STATE_TOPIC:
-            # A live OFFLINE is JMRI's quit signal; a retained one is skipped.
-            if skip_retained:
+            if bool(getattr(msg, "retain", False)) and not args.restore:
+                # Still honor retained OFFLINE after reconnect? Prefer live only.
+                # Live OFFLINE is the kill/quit signal; skip retain on subscribe.
                 return
-            if body.upper() == "OFFLINE":
+            try:
+                body = msg.payload.decode("utf-8", errors="replace").strip().upper()
+            except Exception:
+                return
+            if body == "OFFLINE" and isinstance(guard, DigiconSmlGuard):
                 if args.verbose:
                     print("MQTT track/state OFFLINE -> maybe sml_mode challenge")
                 guard.maybe_start_challenge("jmri-offline")
             return
 
-        # signalmast/<packed>: enroll only (retained counts). Never to serial.
+        # --- signalmast/<packed>: enroll only (retain counts). Never serial. ---
         mast_m = _SIGNALMAST_TOPIC_RE.match(msg.topic)
         if mast_m is not None:
-            guard.note_signalmast(mast_m.group(1))
+            if isinstance(guard, DigiconSmlGuard):
+                guard.note_signalmast(mast_m.group(1))
             return
         if msg.topic.startswith(SIGNALMAST_TOPIC_PREFIX):
             if args.verbose:
@@ -1450,18 +1492,28 @@ def main() -> int:
                 )
             return
 
-        # signalhead/<packed> (optional legacy IH prefix)
+        # --- signalhead/<packed> (optional legacy IH prefix) ---
         if not signalhead_on and msg.topic.startswith(SIGNALHEAD_TOPIC_PREFIX):
             return
         signal_m = _SIGNALHEAD_TOPIC_RE.match(msg.topic)
         if signal_m is not None:
-            if skip_retained:
+            if not args.restore and bool(getattr(msg, "retain", False)):
                 return
-            if body and guard.consume_own_signalhead(msg.topic, body):
+            try:
+                _own_body = msg.payload.decode("utf-8", errors="replace").strip()
+            except Exception:
+                _own_body = ""
+            if (
+                isinstance(guard, DigiconSmlGuard)
+                and _own_body
+                and guard.consume_own_signalhead(msg.topic, _own_body)
+            ):
                 if args.verbose:
-                    print(f"MQTT signalhead ignored (own TX echo): {msg.topic!r} {body}")
+                    print(
+                        f"MQTT signalhead ignored (own TX echo): {msg.topic!r} {_own_body}"
+                    )
                 return
-            if guard.is_in_flight():
+            if isinstance(guard, DigiconSmlGuard) and guard.is_in_flight():
                 if args.verbose:
                     print(
                         "MQTT signalhead ignored (sml_mode RELEASE in flight): "
@@ -1469,10 +1521,18 @@ def main() -> int:
                     )
                 return
             if args.verbose:
+                qos = getattr(msg, "qos", "?")
+                ret = getattr(msg, "retain", "?")
                 print(
-                    f"MQTT RX signalhead topic={msg.topic!r} qos={msg.qos} retain={msg.retain} "
+                    f"MQTT RX signalhead topic={msg.topic!r} qos={qos} retain={ret} "
                     f"raw_bytes={msg.payload!r}"
                 )
+            try:
+                body = msg.payload.decode("utf-8", errors="replace").strip()
+            except Exception as e:
+                if args.verbose:
+                    print(f"MQTT signalhead: UTF-8 decode failed: {e}", file=sys.stderr)
+                return
             body = normalize_signalhead_appearance(body)
             if not _SIGNALHEAD_APPEARANCE_RE.match(body):
                 if args.verbose:
@@ -1483,15 +1543,30 @@ def main() -> int:
                     )
                 return
             packed = signal_m.group(1)
-            # Must be a signal UID on a legal node, and on the live roster unless it is a
-            # GET/QUERY probe or a MASTER signal (display node 0, never Digicon-rostered).
-            if not packed_is_lcos_signal(packed) or not (
-                body.lower() in ("get", "query")
-                or int(packed, 10) < 100
-                or guard.has_packed(packed)
+            # GET/QUERY may probe any signal UID without Digicon roster enroll.
+            # MASTER (display node 0 → packed 32–47) is not Digicon-rostered; allow SET too.
+            is_probe = body.lower() in ("get", "query")
+            is_master_signal = (
+                packed_mqtt_lcos_node_validation_error(packed) is None
+                and int(packed, 10) // 100 == 0
+                and packed_is_lcos_signal(packed)
+            )
+            if not packed_is_lcos_signal(packed) or (
+                not is_probe
+                and not is_master_signal
+                and not (isinstance(guard, DigiconSmlGuard) and guard.has_packed(packed))
             ):
                 if args.verbose:
-                    print(f"MQTT signalhead ignored (not on live roster): {msg.topic!r}")
+                    print(
+                        f"MQTT signalhead ignored (not on live roster): {msg.topic!r}"
+                    )
+                return
+            addr_err = packed_mqtt_lcos_node_validation_error(packed)
+            if addr_err is not None:
+                print(
+                    f"MQTT: skip serial/LCOS — topic {msg.topic!r} packed {packed!r}: {addr_err}",
+                    file=sys.stderr,
+                )
                 return
             line = f"{SIGNALHEAD_TOPIC_PREFIX}{packed} {body}\n".encode("utf-8")
             _queue_serial_cmd(cmd_q, line, label="signalhead")
@@ -1504,10 +1579,16 @@ def main() -> int:
                 )
             return
 
-        # track power
+        # --- track power ---
         power_m = _POWER_HIER_TOPIC_RE.match(msg.topic)
         if power_m is not None:
-            if skip_retained:
+            if not args.restore and bool(getattr(msg, "retain", False)):
+                return
+            try:
+                body = msg.payload.decode("utf-8", errors="replace").strip()
+            except Exception as e:
+                if args.verbose:
+                    print(f"MQTT power cmd: UTF-8 decode failed: {e}", file=sys.stderr)
                 return
             if not _POWER_STATE_RE.match(body):
                 if args.verbose:
@@ -1534,9 +1615,10 @@ def main() -> int:
                 )
             return
 
-        # turnout: track/cmd/turnout/<packed> STATE, or the flat topic with "<packed> STATE"
+        # --- turnout ---
         hier = _TURNOUT_HIER_TOPIC_RE.match(msg.topic)
-        if hier is None and msg.topic != CMD_TURNOUT_TOPIC:
+        is_flat = msg.topic == CMD_TURNOUT_TOPIC
+        if hier is None and not is_flat:
             if args.verbose and msg.topic.startswith(f"{CMD_TURNOUT_TOPIC}/"):
                 print(
                     f"MQTT turnout cmd ignored (topic must be {CMD_TURNOUT_TOPIC!r}/<digits>): "
@@ -1544,31 +1626,42 @@ def main() -> int:
                     file=sys.stderr,
                 )
             return
-        if skip_retained:
+        if not args.restore and bool(getattr(msg, "retain", False)):
             return
         if args.verbose:
+            qos = getattr(msg, "qos", "?")
+            ret = getattr(msg, "retain", "?")
             print(
-                f"MQTT RX turnout cmd topic={msg.topic!r} qos={msg.qos} retain={msg.retain} "
+                f"MQTT RX turnout cmd topic={msg.topic!r} qos={qos} retain={ret} "
                 f"raw_bytes={msg.payload!r}"
             )
+        try:
+            body = msg.payload.decode("utf-8", errors="replace").strip()
+        except Exception as e:
+            if args.verbose:
+                print(f"MQTT turnout cmd: UTF-8 decode failed: {e}", file=sys.stderr)
+            return
         if hier is not None:
-            if not _TURNOUT_STATE_RE.match(body):
+            packed = hier.group(1)
+            if not _turnout_state_payload_ok(body):
                 if args.verbose:
                     print(
                         "MQTT turnout cmd rejected (hierarchical topic): expected payload "
                         f"THROWN, CLOSED, TOGGLE, ON, or OFF; decoded={body!r}"
                     )
                 return
-            packed, state = hier.group(1), body
+            state = body
         else:
-            if not _TURNOUT_FLAT_PAYLOAD_RE.match(body):
+            if not _turnout_flat_payload_ok(body):
                 if args.verbose:
                     print(
                         "MQTT turnout cmd rejected (flat topic): expected '<packed> THROWN', "
                         f"'<packed> CLOSED', or '<packed> TOGGLE', e.g. '408 THROWN': decoded={body!r}"
                     )
                 return
-            packed, state = body.split(None, 1)
+            _flat_parts = body.split(None, 1)
+            packed = _flat_parts[0]
+            state = _flat_parts[1]
         addr_err = packed_mqtt_lcos_node_validation_error(packed)
         if addr_err is not None:
             print(
@@ -1636,7 +1729,12 @@ def main() -> int:
 
     def _read_one_serial_line() -> str | None:
         raw = ser.readline()
-        return raw.decode("utf-8", errors="replace") if raw else None
+        if not raw:
+            return None
+        try:
+            return raw.decode("utf-8", errors="replace")
+        except Exception:
+            return None
 
     def _handle_and_is_ack(line: str) -> bool:
         _handle_serial_text_line(
@@ -1755,7 +1853,7 @@ def main() -> int:
         nonlocal ser
         print(f"sync: reopening {args.com} ({reason})", file=sys.stderr)
         try:
-            if ser.is_open:
+            if ser is not None and getattr(ser, "is_open", False):
                 ser.close()
         except Exception:
             pass
@@ -1853,7 +1951,7 @@ def main() -> int:
         sml_guard.stop()
         _publish_bridge_status(client, BRIDGE_STATUS_OFFLINE, verbose=args.verbose)
         try:
-            if ser.is_open:
+            if ser is not None and getattr(ser, "is_open", False):
                 ser.close()
         except Exception:
             pass
