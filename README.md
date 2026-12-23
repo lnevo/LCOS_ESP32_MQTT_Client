@@ -57,7 +57,7 @@ Edit **`lcos_mqtt_bridge.cpp`** — subscribe list for **your** display / field 
 static const uint16_t kSubscribeDisplayNodes[] = { 1, 2, 3, 4, 12, 13 };
 ```
 
-Replace with the JMRI-style **display** node numbers you need event-125 coverage for. After changing firmware, reflash (Windows helper: `scripts/windows/flash_nano.py` or your usual `flash_lcos.bat` / IDE upload).
+Replace with the JMRI-style **display** node numbers you need event-125 coverage for. After changing firmware, reflash (`./bridge flash` on the Pi, or the Arduino IDE).
 
 USB serial defaults to **250000** baud (`Serial.begin` in the `.ino` and `DEFAULT_BAUD` in `serial_to_mqtt.py` — keep them matched).
 
@@ -147,7 +147,7 @@ Without that script, the Nano + Python bridge still works for MQTT turnouts/sens
 | `lcos/` | Vendor LCOS library (do not “fix” casually) |
 | `reference/` | Upstream bare-client patterns |
 | `docs/` | OS setup, dual-path signals, sync recovery |
-| `scripts/windows/` | Lab helpers (flash, smoke, restart) |
+| `scripts/` | Service control: `linux/bridge.sh`, `windows/bridge.ps1` and its runner |
 | `tests/` | Unit tests for sync-watch / SML guard |
 
 ## License / copyright
