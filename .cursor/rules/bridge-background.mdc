@@ -32,6 +32,6 @@ Control: `bridge start | stop | restart | status | log` (`bridge.cmd` in the rep
 
 ## Do not
 
-- Run a second bridge (`run_serial_mqtt.cmd`, `start_bridge_detached.py`, ...) while the background one
+- Run a second bridge (`run_serial_mqtt.cmd`, `run_serial_mqtt.sh`, ...) while the background one
   is running: two processes would fight over the serial port. `bridge status` warns about a foreground bridge.
 - Leave the bridge stopped after your work, or leave stray test bridges running.
