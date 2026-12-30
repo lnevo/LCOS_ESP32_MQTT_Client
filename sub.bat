@@ -1,1 +1,1 @@
-"c:\Program Files"\Mosquitto\mosquitto_sub.exe -h 192.168.137.2 -t "#" -v
+"c:\Program Files"\Mosquitto\mosquitto_sub.exe -h 10.0.0.150 -t "#" -v
