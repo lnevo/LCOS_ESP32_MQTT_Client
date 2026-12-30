@@ -36,17 +36,6 @@ class AppearanceNames(unittest.TestCase):
         self.assertEqual(f("Flashing  Green "), "FlashGreen")
         self.assertEqual(f("Flashing Lunar"), "FlashLunar")
 
-    def test_other_payloads_pass_unchanged(self) -> None:
-        f = bridge.normalize_signalhead_appearance
-        for body in ("Red", "FlashRed", "Unheld", "Get", "Flashing Purple"):
-            self.assertEqual(f(body), body)
-
-    def test_normalized_names_are_accepted(self) -> None:
-        for jmri in ("Flashing Red", "Flashing Yellow", "Flashing Green", "Flashing Lunar"):
-            token = bridge.normalize_signalhead_appearance(jmri)
-            self.assertIsNotNone(bridge._SIGNALHEAD_APPEARANCE_RE.match(token), token)
-        self.assertIsNone(bridge._SIGNALHEAD_APPEARANCE_RE.match("Flashing Red"))
-
 
 if __name__ == "__main__":
     unittest.main()

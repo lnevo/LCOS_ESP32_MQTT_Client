@@ -1,60 +1,13 @@
 #!/usr/bin/env python3
-"""
-Serial -> MQTT bridge (read-only from the LCOS node's perspective: LCOS lines out, MQTT publish).
+"""Serial <-> MQTT bridge for the Nano running the LCOS bridge sketch.
 
-Host companion for an Arduino Nano running the LCOS JMRI/MQTT bridge sketch (repo folder name
-retains ESP32 historically). The Nano sends one line per message:  <topic><space><payload>\\n  (LF only).
-We publish each line to the MQTT broker with retain=True (same as mosquitto_pub -r).
-
-Optional debug heartbeat (DEBUG_HEARTBEAT or --debug-heartbeat): periodically sends USB-only
-PING on serial (same as sync-watch; no turnout throw). Inbound MQTT on HEARTBEAT_MQTT_TOPIC
-with payload PING is forwarded to serial; serial ACK lines are published to that topic.
-Retained MQTT messages are skipped by default (--restore / -r applies them: turnout cmds to
-serial, and retained PING on the heartbeat topic).
-With heartbeat off,
-none of that runs. Turnout state on MQTT still comes only from real layout traffic on the serial
-lines, not from the heartbeat path.
-
-On MQTT connect we publish BRIDGE_STATUS_ONLINE to track/bridge/status (retained). On clean exit we
-publish BRIDGE_STATUS_OFFLINE (best-effort before disconnect).
-
-Host -> bridge ops (not retained): payload RESUBSCRIBE | RESUBSCRIBE FORCE | REOPEN | PING | HBLOOP on
-track/bridge/cmd. Plain MQTT RESUBSCRIBE is refused while HBLOOP is established (use FORCE);
-when not established it fires with no cooldown. HBLOOP: skip probes while sensor/signal*
-feedback is fresh; after established→lost, RESUBSCRIBE in 1s; if still down, echo every 5s
-and RESUBSCRIBE every 60s until echo/traffic recovers (then reset). Cold-start miss uses
-the 60s cycle only. Lifecycle: established / lost / miss / recovered.
-See docs/signal_sync_recovery.md.
-
-Digicon SML guard (track/bridge/sml_mode): on bridge start (and JMRI track/state
-OFFLINE), only if retained/last sml_mode is **enabled**, publish "query". A live Digicon
-with SML Enabled replies "enabled". If no reply within SML_MODE_QUERY_TIMEOUT_SEC, publish
-retained **"disabling"** immediately, wait SML_MODE_DISABLING_WAIT_SEC (live Digicon may
-still ACK "enabled" and abort), then one Red/Unheld burst for the live signalmast roster (UID 32–47) on serial **and** MQTT (`track/signalhead/<packed>` Red, then Unheld)
-→ retain "disabled". **enabling / aborting / aborted** are not treated as
-disabled: watch until **enabled** (SML_MODE_BOOT_ABORT_TIMEOUT_SEC); if that never
-arrives, run the same query/disabling/RELEASE path. Duplicate track/state OFFLINE is ignored
-while a challenge/RELEASE is already in flight. If sml_mode is already
-disabled/missing, skip — no radio storm.
-
-Turnout commands: subscribe to track/cmd/turnout/# (JMRI: topic track/cmd/turnout/<packed>, payload
-THROWN, CLOSED, TOGGLE, or ON/OFF for relay UIDs). Optionally still accept flat topic
-track/cmd/turnout with payload "<packed> THROWN". Serial to the Nano is always
-"track/cmd/turnout/<packed> …\\n". Packed UIDs 51–66 (Relay Obj) are sent as LCOS
-EVENT_CONTROL_CMD on/off; 8–15 remain turnout ALIGN_*. TOGGLE is LCOS ALIGN_TOGGLE (turnouts only).
-
-SignalHead → Nano: on by default (FORWARD_SIGNALHEAD_CMDS). Digicon/JMRI publish
-track/signalhead/<packed> Red|Yellow|Green|… (no IH in the topic); firmware sends
-EVENT_SIGNAL_CMD set-only (no auto-RELEASE; signalmast echo off unless compiled on).
-Opt out with FORWARD_SIGNALHEAD_CMDS = False.
-
-Usage:
-  Windows:  run_serial_mqtt.cmd [-h|/?|...] [verbose] [debug] [heartbeat] [restore] [-- python-args...]
-            python serial_to_mqtt.py --com COM3 --broker ...
-  Linux:    ./run_serial_mqtt.sh [-h|-?|--help] [-v] [-d] [-hb] [-r] [-- extra python args]
-            SERIAL_PORT=/dev/ttyACM0 BROKER=... ./run_serial_mqtt.sh
-
-Requires: pip install -r requirements.txt. Setup: docs/serial_mqtt_windows.md, docs/serial_mqtt_linux.md.
+Serial in: one "<topic> <payload>" line per message, published retained.
+MQTT in: turnout, power and signalhead commands, written to serial as text lines.
+Also: bridge status on track/bridge/status, ops on track/bridge/cmd (RESUBSCRIBE,
+RESUBSCRIBE FORCE, REOPEN, PING, HBLOOP), USB PING and HBLOOP health with RESUBSCRIBE
+recovery (docs/signal_sync_recovery.md), and the Digicon SML guard on
+track/bridge/sml_mode. Retained commands are skipped unless --restore.
+Setup and launchers: docs/serial_mqtt_windows.md, docs/serial_mqtt_linux.md.
 """
 
 from __future__ import annotations
@@ -95,43 +48,35 @@ DEFAULT_BAUD = 250000
 DEFAULT_BROKER = "192.168.137.1"
 DEFAULT_MQTT_PORT = 1883
 
-# --- Debug heartbeat (USB-only serial ping; publish Arduino "ACK ..." to MQTT) ---
-# Set True here, or pass --debug-heartbeat on the command line (either enables the feature).
-# Never throws turnouts — health is text ACK only. Turnout ACK miss is separate (normal ops).
+# Debug heartbeat (--debug-heartbeat): an extra USB PING on an interval, MQTT PING on
+# HEARTBEAT_MQTT_TOPIC -> serial, serial ACK lines -> that topic. Never throws a turnout.
 DEBUG_HEARTBEAT = False
 HEARTBEAT_INTERVAL_SEC = 10.0
-# USB-only health (firmware ACKs; no radio / no turnout). Sync watchdog + debug HB use this.
 USB_PING_SERIAL_LINE = b"PING\n"
-HEARTBEAT_SERIAL_LINE = USB_PING_SERIAL_LINE
-# Re-emit LCOS event-125 subscriptions on the Nano (after master loss / soft desync).
+# Re-emit the LCOS event-125 subscriptions on the Nano.
 RESUBSCRIBE_SERIAL_LINE = b"RESUBSCRIBE\n"
-# MQTT topic for the raw serial reply (e.g. "ACK PING").
 HEARTBEAT_MQTT_TOPIC = "track/bridge/heartbeat"
 
-# Sync recovery (USB ACK miss / serial death → reopen COM and/or RESUBSCRIBE).
+# Sync recovery (USB ACK miss / serial death -> reopen the port and/or RESUBSCRIBE).
 SYNC_WATCH_DEFAULT = True
 SYNC_ACK_FAIL_LIMIT = 3
 SYNC_USB_PING_INTERVAL_SEC = 12.0
 SYNC_RESUBSCRIBE_COOLDOWN_SEC = 45.0
 SYNC_REOPEN_COOLDOWN_SEC = 20.0
-# Must match kSubscribeDisplayNodes[] in lcos_mqtt_bridge.cpp (plant nodes only — no MASTER 0).
+# Must match kSubscribeDisplayNodes[] in lcos_mqtt_bridge.cpp (plant nodes, no MASTER 0).
 SYNC_SUBSCRIBE_DISPLAY_NODES = (1, 2, 3, 4, 12, 13)
 SYNC_EXPECT_SUBSCRIPTION_ACCEPTS = len(SYNC_SUBSCRIBE_DISPLAY_NODES)
-# After Nano boot/setup(), wait before deciding subscriptions are thin (avoid double RESUBSCRIBE).
+# After the Nano boots, wait this long before judging its subscriptions thin.
 SYNC_BOOT_ACCEPT_GRACE_SEC = 8.0
-# Real HBLOOP: probe every 5s only when sensor/signal* feedback is quiet.
-# Expect HBLOOP ECHO (or suppressed track/sensor/<display*100+7>). Self oct/topic
-# learned from firmware "HBLOOP_SELF <oct>" (and boot "@<0…>"); fallbacks below.
-# Layout RF often routes via a DCC node — layout power-off drops the path to MASTER
-# without clearing MASTER's subscription RAM. After established→lost:
-#   RESUBSCRIBE in 1s; if still down, echo every 5s and RESUBSCRIBE every 60s until
-#   echo/traffic recovers (then reset for the next loss). Cold-start: 60s then enroll.
+# HBLOOP: probe every 5 s when layout feedback is quiet. After established -> lost:
+# RESUBSCRIBE in 1 s, then every 60 s until echo or traffic returns. Cold start: 60 s only.
+# The bridge's own node comes from the firmware's "HBLOOP_SELF <oct>" or boot "@<0...>".
 SYNC_HBLOOP_DEFAULT = True
 SYNC_HBLOOP_INTERVAL_SEC = 5.0
 SYNC_HBLOOP_FAIL_LIMIT = 1
 SYNC_HBLOOP_FIRST_RESUB_DELAY_SEC = 1.0
 SYNC_HBLOOP_RETRY_SEC = 60.0
-# While recovering: at most one ops-traffic reminder per this interval.
+# While recovering: at most one "no layout feedback" reminder per this interval.
 SYNC_HBLOOP_FEEDBACK_HINT_INTERVAL_SEC = 60.0
 HBLOOP_FEEDBACK_GAP_SUFFIX = "  [HBLOOP down — cmds OK, no layout feedback]"
 HBLOOP_SERIAL_LINE = b"HBLOOP\n"
@@ -232,14 +177,9 @@ SML_GUARD_RELEASE = object()
 
 
 def packed_mqtt_lcos_node_validation_error(packed: str) -> str | None:
-    """
-    JMRI-style packed = display_node*100 + uid. Before sending a line to serial, ensure the
-    node part (packed // 100) is a valid "display" node: the decimal string must use only
-    octal digits 0–7, because firmware maps it to the RF24 address with strtoul(digits, 8).
-
-    Return None if valid; otherwise a short error message. Call this from any MQTT handler
-    that embeds a packed address and forwards to serial, so bad addresses never leave Python.
-    """
+    """None if the node part (packed // 100) of a JMRI-style packed address is valid, else
+    an error message. The firmware reads the node with strtoul(digits, 8), so only digits
+    0-7 are legal. Every MQTT handler checks this before a packed address goes to serial."""
     if not packed:
         return "empty packed address"
     if not packed.isascii() or not packed.isdigit():
@@ -311,19 +251,15 @@ class DigiconSmlGuard:
         *,
         verbose: bool,
         packed_heads: tuple[str, ...] = (),
-        query_timeout_sec: float = SML_MODE_QUERY_TIMEOUT_SEC,
-        disabling_wait_sec: float = SML_MODE_DISABLING_WAIT_SEC,
-        red_hold_sec: float = SML_MODE_RED_HOLD_SEC,
-        boot_abort_timeout_sec: float = SML_MODE_BOOT_ABORT_TIMEOUT_SEC,
     ) -> None:
         self._client = client
         self._cmd_q = serial_cmd_queue
         self._verbose = verbose
         self._packed: set[str] = set(packed_heads)
-        self._query_timeout_sec = query_timeout_sec
-        self._disabling_wait_sec = disabling_wait_sec
-        self._red_hold_sec = red_hold_sec
-        self._boot_abort_timeout_sec = boot_abort_timeout_sec
+        self._query_timeout_sec = SML_MODE_QUERY_TIMEOUT_SEC
+        self._disabling_wait_sec = SML_MODE_DISABLING_WAIT_SEC
+        self._red_hold_sec = SML_MODE_RED_HOLD_SEC
+        self._boot_abort_timeout_sec = SML_MODE_BOOT_ABORT_TIMEOUT_SEC
         self._lock = threading.Lock()
         self._waiting = False
         self._got_enabled = False
@@ -624,20 +560,11 @@ class DigiconSmlGuard:
 
 
 class SerialSyncWatchdog:
-    """Detect Nano/USB desync and MASTER distributor / RF-path loss.
+    """Detect Nano/USB desync and loss of the MASTER distributor or the radio path.
 
-    Layers (cheapest first):
-      1) USB PING -> ACK PING  (serial path alive; quiet unless miss)
-      2) Turnout cmd ACK miss streak  (Nano not echoing text)
-      3) Nano boot banner  (arm thin-accept check; setup() already subscribed)
-      4) SerialException  (COM stolen / USB drop) -> reopen
-      5) RESUBSCRIBE text  (manual / USB recovery — re-emit event 125)
-      6) HBLOOP: probe when quiet. Established→lost: RESUBSCRIBE after 1s; if still
-         down, echo every 5s and RESUBSCRIBE every 60s until echo/traffic. Recover
-         resets the 1s-first path for the next loss. Cold-start uses 60s first.
-
-    MQTT broker resubscribe alone does not fix layout silence — LCOS radio
-    subscriptions live on the Nano / MASTER.
+    USB PING -> ACK PING, turnout ACK misses, the Nano boot banner (thin-subscription
+    check), serial faults (reopen) and HBLOOP (see SYNC_HBLOOP_* above). An MQTT
+    resubscribe does not fix layout silence: the LCOS subscriptions live on the Nano.
     """
 
     def __init__(
@@ -761,8 +688,8 @@ class SerialSyncWatchdog:
                 file=sys.stderr,
             )
 
-    def _mark_hbloop_healthy_locked(self, source: str) -> str | None:
-        """Caller holds lock. Returns a log label if a lifecycle message should print."""
+    def _mark_hbloop_healthy_locked(self) -> str | None:
+        """Caller holds lock. Returns "established" or "recovered" when that should print."""
         first = not self._hbloop_established
         recovering = self._hbloop_recovering or (
             self._seen_hbloop_echo and not self._hbloop_established
@@ -777,27 +704,25 @@ class SerialSyncWatchdog:
         self._hbloop_awaiting_first_resub = False
         self._hbloop_60s_quiet = False
         self._last_feedback_hint_mono = 0.0
-        if first and not recovering:
-            return "established"
         if recovering:
-            return f"recovered:{source}"
-        return None
+            return "recovered"
+        return "established" if first else None
+
+    def _announce_hbloop(self, label: str | None, suffix: str = "") -> None:
+        if label is not None:
+            print(f"sync: HBLOOP {label}{suffix}", file=sys.stderr)
+            self._emit_hbloop_status(active=True)
 
     def note_layout_traffic(self, topic: str) -> None:
-        """Sensor / signal* serial feedback — proves distributor; skip HBLOOP probes."""
+        """Sensor / signal / turnout feedback on serial proves the distributor: skip HBLOOP probes."""
         if not self.enabled or not self.hbloop_enabled:
             return
         if not topic.startswith(_HBLOOP_TRAFFIC_TOPIC_PREFIXES):
             return
         with self._lock:
             self._last_layout_traffic_mono = time.monotonic()
-            label = self._mark_hbloop_healthy_locked("traffic")
-        if label == "established":
-            print("sync: HBLOOP established (layout feedback)", file=sys.stderr)
-            self._emit_hbloop_status(active=True)
-        elif label and label.startswith("recovered:"):
-            print("sync: HBLOOP recovered (layout feedback)", file=sys.stderr)
-            self._emit_hbloop_status(active=True)
+            label = self._mark_hbloop_healthy_locked()
+        self._announce_hbloop(label, " (layout feedback)")
 
     def note_turnout_ack(self, ok: bool) -> None:
         if not self.enabled:
@@ -876,7 +801,7 @@ class SerialSyncWatchdog:
             return
         if stripped.startswith("ACK HBLOOP"):
             return
-        if stripped == "HBLOOP ECHO" or stripped.startswith("HBLOOP ECHO"):
+        if stripped.startswith("HBLOOP ECHO"):
             self.note_hbloop_echo("echo")
             return
         if stripped.startswith("Subscription accepted"):
@@ -1035,15 +960,10 @@ class SerialSyncWatchdog:
             return self._resubscribe_reason or "resubscribe"
 
     def note_hbloop_echo(self, source: str = "echo") -> None:
-        """Real LCOS HBLOOP path: serial HBLOOP ECHO or suppressed track/sensor/1507."""
+        """Real LCOS HBLOOP path: serial HBLOOP ECHO or the suppressed track/sensor/<node>07."""
         with self._lock:
-            label = self._mark_hbloop_healthy_locked(source)
-        if label == "established":
-            print("sync: HBLOOP established", file=sys.stderr)
-            self._emit_hbloop_status(active=True)
-        elif label and label.startswith("recovered:"):
-            print("sync: HBLOOP recovered", file=sys.stderr)
-            self._emit_hbloop_status(active=True)
+            label = self._mark_hbloop_healthy_locked()
+        self._announce_hbloop(label)
 
     def maybe_queue_usb_ping(self) -> bool:
         """Return True if the main loop should send USB_PING_SERIAL_LINE."""
@@ -1156,9 +1076,6 @@ class SerialSyncWatchdog:
             if not first and not self._hbloop_60s_quiet:
                 self._hbloop_60s_quiet = True
                 announce_60s = True
-            elif first:
-                # 1s shot done; subsequent fires are the quiet 60s cadence.
-                pass
         if fire:
             if first:
                 print(
@@ -1279,7 +1196,7 @@ def _handle_serial_text_line(
             client, stripped, heartbeat_on=heartbeat_on, verbose=verbose
         )
         return
-    if stripped == "HBLOOP ECHO" or stripped.startswith("HBLOOP ECHO"):
+    if stripped.startswith("HBLOOP ECHO"):
         return
 
     # Auto HBLOOP RESUBSCRIBE loop: keep ACK / firmware enroll lines quiet.
@@ -1766,8 +1683,7 @@ def main() -> int:
 
     client.loop_start()
 
-    bridge_online_published = _publish_bridge_status(client, BRIDGE_STATUS_ONLINE, verbose=args.verbose)
-    if not bridge_online_published:
+    if not _publish_bridge_status(client, BRIDGE_STATUS_ONLINE, verbose=args.verbose):
         client.loop_stop()
         client.disconnect()
         return 1
@@ -1800,18 +1716,16 @@ def main() -> int:
         ser = open_bridge_serial(args.com, args.baud, pulse_reset=False)
     except serial.SerialException as e:
         print(f"Serial open failed: {e}", file=sys.stderr)
-        if bridge_online_published:
-            _publish_bridge_status(client, BRIDGE_STATUS_OFFLINE, verbose=args.verbose)
+        _publish_bridge_status(client, BRIDGE_STATUS_OFFLINE, verbose=args.verbose)
         client.loop_stop()
         client.disconnect()
         return 1
 
     last_heartbeat = time.monotonic()
-    # Turnout cmds: wait briefly for Nano ACK (USB RX was garbled without pacing).
-    # Signalhead cmds: no ACK expected — pace with a short gap only.
+    # Turnout cmds wait briefly for the Nano's ACK (USB RX was garbled without pacing);
+    # signalhead cmds get no ACK, only a short gap.
     # TODO: revisit serial ACK/pacing speeds (turnout 0.35s, signalhead 50ms).
     _ACK_WAIT_SEC = 0.35
-    _SIGNALHEAD_GAP_SEC = SML_MODE_SERIAL_GAP_SEC
 
     def _read_one_serial_line() -> str | None:
         raw = ser.readline()
@@ -1834,39 +1748,41 @@ def main() -> int:
         )
         return line.strip("\r\n").startswith("ACK ")
 
-    def _drain_serial_nonblocking(max_sec: float = 0.02) -> None:
-        """Pull any pending Nano lines (status/ACK) without waiting for a specific ACK."""
-        deadline = time.monotonic() + max_sec
+    def _write_health(line_out: bytes) -> bool:
+        """PING / HBLOOP / RESUBSCRIBE: no ACK wait; a serial fault asks for a reopen."""
+        try:
+            ser.write(line_out)
+            ser.flush()
+        except serial.SerialException as exc:
+            sync_watch.note_serial_exception(exc)
+            return False
+        return True
+
+    def _write_and_log(line_out: bytes) -> None:
+        ser.write(line_out)
+        ser.flush()
+        hint = sync_watch.take_ops_feedback_gap_hint()
+        if args.verbose:
+            print(f"MQTT -> serial {line_out!r}{hint}")
+        elif hint:
+            print(f"sync:{hint}", file=sys.stderr)
+
+    def _write_serial_signalhead(line_out: bytes) -> None:
+        """Signalhead SET/RELEASE: no ACK wait; read what is pending, then a short gap."""
+        _write_and_log(line_out)
+        deadline = time.monotonic() + 0.02
         while time.monotonic() < deadline:
             line = _read_one_serial_line()
             if line is None:
                 break
             _handle_and_is_ack(line)
-
-    def _write_serial_signalhead(line_out: bytes, *, gap_sec: float | None = None) -> None:
-        """Signalhead SET/RELEASE — no ACK wait; short gap for USB/Nano pacing."""
-        ser.write(line_out)
-        ser.flush()
-        hint = sync_watch.take_ops_feedback_gap_hint()
-        if args.verbose:
-            print(f"MQTT -> serial {line_out!r}{hint}")
-        elif hint:
-            print(f"sync:{hint}", file=sys.stderr)
-        _drain_serial_nonblocking(0.02)
-        time.sleep(_SIGNALHEAD_GAP_SEC if gap_sec is None else gap_sec)
+        time.sleep(SML_MODE_SERIAL_GAP_SEC)
 
     def _write_serial_cmd(line_out: bytes) -> None:
-        # Digicon / JMRI signalhead: firmware does not ACK these the way turnout cmds do.
         if line_out.startswith(SIGNALHEAD_TOPIC_PREFIX.encode("ascii")):
             _write_serial_signalhead(line_out)
             return
-        ser.write(line_out)
-        ser.flush()
-        hint = sync_watch.take_ops_feedback_gap_hint()
-        if args.verbose:
-            print(f"MQTT -> serial {line_out!r}{hint}")
-        elif hint:
-            print(f"sync:{hint}", file=sys.stderr)
+        _write_and_log(line_out)
         deadline = time.monotonic() + _ACK_WAIT_SEC
         saw_ack = False
         while time.monotonic() < deadline:
@@ -1882,11 +1798,9 @@ def main() -> int:
                         break
                     _handle_and_is_ack(more)
                 break
+        sync_watch.note_turnout_ack(saw_ack)
         if not saw_ack:
-            sync_watch.note_turnout_ack(False)
             print("MQTT -> serial: no ACK within timeout", file=sys.stderr)
-        else:
-            sync_watch.note_turnout_ack(True)
 
     def _run_sml_guard_release() -> None:
         """Announce disabling → wait → (unless Digicon ACKs) Red → hold → Unheld → disabled."""
@@ -1909,10 +1823,7 @@ def main() -> int:
             if err is not None:
                 print(f"sml_mode burst skip {packed}: {err}", file=sys.stderr)
                 continue
-            _write_serial_signalhead(
-                f"{SIGNALHEAD_TOPIC_PREFIX}{packed} Red\n".encode("utf-8"),
-                gap_sec=gap,
-            )
+            _write_serial_signalhead(f"{SIGNALHEAD_TOPIC_PREFIX}{packed} Red\n".encode("utf-8"))
             sml_guard.publish_head_to_mqtt(packed, "Red")
         print(f"sml_mode: holding Red {hold}s before Unheld")
         hold_deadline = time.monotonic() + hold
@@ -1934,10 +1845,7 @@ def main() -> int:
             err = packed_mqtt_lcos_node_validation_error(packed)
             if err is not None:
                 continue
-            _write_serial_signalhead(
-                f"{SIGNALHEAD_TOPIC_PREFIX}{packed} Unheld\n".encode("utf-8"),
-                gap_sec=gap,
-            )
+            _write_serial_signalhead(f"{SIGNALHEAD_TOPIC_PREFIX}{packed} Unheld\n".encode("utf-8"))
             sml_guard.publish_head_to_mqtt(packed, "Unheld")
         sml_guard.finish_disabled()
 
@@ -1952,9 +1860,7 @@ def main() -> int:
         time.sleep(1.5)
         for attempt in range(1, 8):
             try:
-                ser = open_bridge_serial(
-                    args.com, args.baud, pulse_reset=True
-                )
+                ser = open_bridge_serial(args.com, args.baud, pulse_reset=True)
                 print(f"sync: serial reopened (attempt {attempt})")
                 boot_deadline = time.monotonic() + 4.0
                 while time.monotonic() < boot_deadline:
@@ -1970,14 +1876,10 @@ def main() -> int:
         return False
 
     def _send_resubscribe(reason: str) -> None:
-        # Quiet 60s HBLOOP cadence: one "retrying every 60s" already printed.
+        # The quiet 60 s cadence already printed its one "retrying every 60s".
         if reason != "hbloop-retry-60s" or not sync_watch.hbloop_quiet_retry_mode():
             print(f"sync: RESUBSCRIBE ({reason})")
-        try:
-            ser.write(RESUBSCRIBE_SERIAL_LINE)
-            ser.flush()
-        except serial.SerialException as exc:
-            sync_watch.note_serial_exception(exc)
+        if not _write_health(RESUBSCRIBE_SERIAL_LINE):
             return
         sync_watch.mark_resubscribe_sent(reason)
         deadline = time.monotonic() + 5.0
@@ -2015,19 +1917,8 @@ def main() -> int:
                     if line_out is SML_GUARD_RELEASE:
                         _run_sml_guard_release()
                         continue
-                    if line_out == USB_PING_SERIAL_LINE:
-                        try:
-                            ser.write(USB_PING_SERIAL_LINE)
-                            ser.flush()
-                        except serial.SerialException as exc:
-                            sync_watch.note_serial_exception(exc)
-                        continue
-                    if line_out == HBLOOP_SERIAL_LINE:
-                        try:
-                            ser.write(HBLOOP_SERIAL_LINE)
-                            ser.flush()
-                        except serial.SerialException as exc:
-                            sync_watch.note_serial_exception(exc)
+                    if line_out in (USB_PING_SERIAL_LINE, HBLOOP_SERIAL_LINE):
+                        _write_health(line_out)
                         continue
                     _write_serial_cmd(line_out)
 
@@ -2036,26 +1927,18 @@ def main() -> int:
                         ping_cmd_queue.get_nowait()
                     except queue.Empty:
                         break
-                    ser.write(HEARTBEAT_SERIAL_LINE)
+                    ser.write(USB_PING_SERIAL_LINE)
                     ser.flush()
 
                 now = time.monotonic()
                 if heartbeat_on and (now - last_heartbeat) >= HEARTBEAT_INTERVAL_SEC:
-                    ser.write(HEARTBEAT_SERIAL_LINE)
+                    ser.write(USB_PING_SERIAL_LINE)
                     ser.flush()
                     last_heartbeat = now
                 elif sync_watch.maybe_queue_usb_ping():
-                    try:
-                        ser.write(USB_PING_SERIAL_LINE)
-                        ser.flush()
-                    except serial.SerialException as exc:
-                        sync_watch.note_serial_exception(exc)
+                    _write_health(USB_PING_SERIAL_LINE)
                 if sync_watch.maybe_queue_hbloop_probe():
-                    try:
-                        ser.write(HBLOOP_SERIAL_LINE)
-                        ser.flush()
-                    except serial.SerialException as exc:
-                        sync_watch.note_serial_exception(exc)
+                    _write_health(HBLOOP_SERIAL_LINE)
 
                 line = _read_one_serial_line()
                 if line is None:
@@ -2066,8 +1949,7 @@ def main() -> int:
                 time.sleep(0.5)
     finally:
         sml_guard.stop()
-        if bridge_online_published:
-            _publish_bridge_status(client, BRIDGE_STATUS_OFFLINE, verbose=args.verbose)
+        _publish_bridge_status(client, BRIDGE_STATUS_OFFLINE, verbose=args.verbose)
         try:
             if ser is not None and getattr(ser, "is_open", False):
                 ser.close()
